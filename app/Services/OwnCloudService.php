@@ -13,24 +13,81 @@ class OwnCloudService
 
     private string $password;
 
+    private string $publicSharePassword;
+
     public function __construct()
     {
         $this->base = config('services.owncloud.url');
         $this->user = config('services.owncloud.user');
         $this->password = config('services.owncloud.password');
+        $this->publicSharePassword = config('services.owncloud.public_share_password', $this->password);
     }
 
     protected function client()
     {
-        return Http::withBasicAuth(
-            $this->user,
-            $this->password
-        );
+        $username = $this->user;
+        $password = $this->password;
+
+        if ($this->isPublicShareUrl($this->base)) {
+            $username = $this->publicShareToken();
+            $password = $this->publicSharePassword;
+        }
+
+        return Http::withBasicAuth($username, $password);
     }
 
     protected function endpoint($path = '')
     {
-        return "{$this->base}/remote.php/dav/files/{$this->user}/{$path}";
+        $base = rtrim($this->base, '/');
+        $trimmedPath = ltrim($path, '/');
+
+        if ($this->isPublicShareUrl($base)) {
+            $token = $this->publicShareToken();
+            $base = $this->publicShareBaseUrl($base, $token);
+
+            return $trimmedPath === ''
+                ? $base
+                : $base . '/' . $trimmedPath;
+        }
+
+        if (str_contains($base, '/remote.php/dav/files/')) {
+            return $trimmedPath === ''
+                ? $base
+                : $base . '/' . $trimmedPath;
+        }
+
+        return $base . '/remote.php/dav/files/' . $this->user . '/' . $trimmedPath;
+    }
+
+    protected function isPublicShareUrl(string $url): bool
+    {
+        return preg_match('#/s/[^/]+#', $url) === 1;
+    }
+
+    protected function publicShareToken(): string
+    {
+        $parsed = parse_url($this->base);
+
+        if (! isset($parsed['path'])) {
+            return '';
+        }
+
+        preg_match('#/s/([^/]+)#', $parsed['path'], $matches);
+
+        return $matches[1] ?? '';
+    }
+
+    protected function publicShareBaseUrl(string $url, string $token): string
+    {
+        $parsed = parse_url($url);
+
+        if (! isset($parsed['host'])) {
+            return $url;
+        }
+
+        $scheme = $parsed['scheme'] ?? 'https';
+
+        return $scheme . '://' . $parsed['host'] . '/remote.php/dav/public-files/' . $token;
     }
 
     public function folders($folder = 'Documents')
@@ -89,11 +146,23 @@ class OwnCloudService
         $items = $this->listFolder($folder);
         $results = [];
 
-        foreach ($items as $item) {
-            $name = strtolower($item['name'] ?? '');
-            $path = strtolower($item['path'] ?? '');
+        $normalizedQuery = $this->normalizeText($query);
 
-            if (str_contains($name, $query) || str_contains($path, $query)) {
+        foreach ($items as $item) {
+            $name = $this->normalizeText($item['name'] ?? '');
+            $path = $this->normalizeText($item['path'] ?? '');
+
+            $matchesQuery = $normalizedQuery === ''
+                ? false
+                : (str_contains($name, $normalizedQuery) || str_contains($path, $normalizedQuery));
+
+            $matchesTokens = $normalizedQuery === ''
+                ? false
+                : collect(str_split($normalizedQuery))
+                    ->filter(fn ($char) => $char !== '')
+                    ->contains(fn ($char) => str_contains($name, $char) || str_contains($path, $char));
+
+            if ($matchesQuery || $matchesTokens) {
                 $results[] = $item;
             }
 
@@ -105,6 +174,54 @@ class OwnCloudService
         }
 
         return $results;
+    }
+
+    protected function normalizeText(string $value): string
+    {
+        $value = strtolower($value);
+        $value = str_replace(['_', '-', '.', ' ', '/', '\\'], '', $value);
+        $value = iconv('UTF-8', 'ASCII//TRANSLIT', $value) ?: $value;
+        $value = preg_replace('/[^a-z0-9]/', '', $value) ?? $value;
+
+        return trim($value);
+    }
+
+    protected function normalizePath(string $href): string
+    {
+        $decodedHref = urldecode($href);
+        $segments = preg_split('#/+#', trim($decodedHref, '/'));
+
+        if ($segments === false || count($segments) < 4) {
+            return trim($decodedHref, '/');
+        }
+
+        $index = 0;
+
+        while ($index < count($segments)) {
+            if ($segments[$index] === 'remote.php') {
+                $davIndex = $index + 1;
+                if (($segments[$davIndex] ?? '') === 'dav') {
+                    $targetIndex = $davIndex + 1;
+                    if (($segments[$targetIndex] ?? '') === 'files' || ($segments[$targetIndex] ?? '') === 'public-files') {
+                        $start = $targetIndex + 1;
+                        if ($start < count($segments)) {
+                            $parts = array_slice($segments, $start);
+                            if (count($parts) > 1) {
+                                array_shift($parts);
+                            }
+
+                            return implode('/', $parts);
+                        }
+
+                        return '';
+                    }
+                }
+            }
+
+            $index++;
+        }
+
+        return trim($decodedHref, '/');
     }
 
     protected function listFolder(string $folder = 'Documents'): array
@@ -154,17 +271,27 @@ class OwnCloudService
 
         foreach ($parsed->xpath('//d:response') as $responseNode) {
             $href = (string) $responseNode->href;
-            $prop = $responseNode->propstat->prop;
-            $displayName = (string) $prop->displayname;
-            $resourceType = $prop->resourcetype;
+            $prop = null;
+
+            foreach ($responseNode->xpath('./d:propstat/d:prop') as $propNode) {
+                $prop = $propNode;
+                break;
+            }
+
+            if ($prop === null) {
+                continue;
+            }
+
+            $displayName = isset($prop->displayname) ? (string) $prop->displayname : '';
+            $resourceType = isset($prop->resourcetype) ? $prop->resourcetype : null;
             $isDirectory = $resourceType && isset($resourceType->collection);
-            $contentLength = (string) $prop->getcontentlength;
-            $contentType = (string) $prop->getcontenttype;
-            $lastModified = (string) $prop->getlastmodified;
-            $etag = (string) $prop->getetag;
+            $contentLength = isset($prop->getcontentlength) ? (string) $prop->getcontentlength : '';
+            $contentType = isset($prop->getcontenttype) ? (string) $prop->getcontenttype : '';
+            $lastModified = isset($prop->getlastmodified) ? (string) $prop->getlastmodified : '';
+            $etag = isset($prop->getetag) ? (string) $prop->getetag : '';
 
             $name = basename($href);
-            $path = trim(str_replace('/remote.php/dav/files/' . $this->user . '/', '', $href), '/');
+            $path = $this->normalizePath($href);
 
             if ($name === '') {
                 continue;
